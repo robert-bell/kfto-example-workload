@@ -1,0 +1,80 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: kfto-test
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pytorch-training-script
+  namespace: kfto-test
+data:
+  train.py: |
+    import os
+    import time
+    import torch
+    import torch.distributed as dist
+
+    def main():
+        dist.init_process_group(backend="gloo")
+        local_rank = int(os.environ.get("LOCAL_RANK", 0))
+
+        rank = dist.get_rank()
+        world_size = dist.get_world_size()
+        print(f"Rank {rank}/{world_size} initialized on rank {local_rank}")
+
+        model = torch.nn.Linear(10, 10)
+
+        optimizer = torch.optim.SGD(model.parameters(), lr=0.01)
+        epoch = 0
+        while True:
+            x = torch.randn(32, 10)
+            y = model(x)
+            loss = y.sum()
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
+            if rank == 0:
+                print(f"Epoch {epoch}, Loss: {loss.item():.4f}")
+            epoch += 1
+            time.sleep(30)
+        
+    if __name__ == "__main__":
+        main()
+---
+apiVersion: kubeflow.org/v1
+kind: PyTorchJob
+metadata:
+  name: pytorch-distributed-training
+  namespace: kfto-test
+spec:
+  pytorchReplicaSpecs:
+    Master:
+      replicas: 1
+      restartPolicy: OnFailure
+      template:
+        spec:
+          containers:
+          - name: pytorch
+            image: quay.io/modh/training:py311-cuda124-torch251
+            command:
+            - /bin/bash
+            - -c
+            - |
+              torchrun \
+                --nnodes=${WORLD_SIZE} \
+                --nproc_per_node=1 \
+                --node_rank=${RANK} \
+                --master_addr=${MASTER_ADDR} \
+                --master_port=${MASTER_PORT} \
+                /mnt/scripts/train.py
+            env:
+            - name: NCCL_DEBUG
+              value: "INFO"
+            volumeMounts:
+            - name: training-script
+              mountPath: /mnt/scripts
+          volumes:
+          - name: training-script
+            configMap:
+              name: pytorch-training-script
